@@ -1,0 +1,11 @@
+# Security Threat Model & OWASP Review (`task_tracker.py`)
+
+| ID | Category / OWASP | Finding in `task_tracker.py` | Severity | Required Fix | Status |
+| :--- | :--- | :--- | :---: | :--- | :---: |
+| **T-01** | Spoofing / OWASP API2 | No authentication on `/tasks`, `PATCH`, `DELETE`. | 🔴 High | Require bearer token / API key or restrict to internal network. | Open |
+| **T-02** | Tampering / OWASP API1 | Global mutable `TASKS`; any caller can edit/delete any task; weak type checks (`bool(data["done"])`). | 🔴 High | Add ownership/auth, validate `title` length, require strict `bool` for `done`. | Open |
+| **T-03** | Repudiation / OWASP A09 | JSON logs lack `request_id`, client IP, and actor ID. | 🟡 Medium | Generate per-request UUID (`X-Request-ID`) and log actor/IP. | Open |
+| **T-04** | Info Disclosure / OWASP API9 | `/boom` triggers 500 + stack traces; no security headers; plain HTTP. | 🟡 Medium | Gate/remove `/boom` (`ENABLE_BOOM=false`), add `X-Content-Type-Options: nosniff`, terminate TLS at proxy. | Open |
+| **T-05** | DoS / OWASP API4 | Unbounded `Content-Length` read, no `JSONDecodeError` handling, unbounded `TASKS` list, no rate limits. | 🔴 High | Cap body size (`413`), return `400` on bad JSON/UTF-8, cap/persist `TASKS`, rate-limit at proxy. | Open |
+| **T-06** | Elevation of Privilege / OWASP A05 | No multi-tenant isolation; spoofable `X-Forwarded-*` headers if misconfigured. | 🟡 Medium | Scope tasks per user, trust proxy headers only from known CIDRs, keep non-root + read-only rootfs in Compose. | Open |
+| **T-07** | Supply Chain / CI | Unpinned/unscanned container image in GitHub Actions. | 🟡 Medium | Add Trivy/image scan step in CI and use least-privilege workflow permissions. | Open |
