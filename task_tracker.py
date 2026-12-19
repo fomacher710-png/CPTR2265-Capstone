@@ -1,6 +1,8 @@
 import json
 import logging
+import os
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
@@ -64,6 +66,7 @@ def configure_logging(level: int = logging.INFO) -> logging.Logger:
 logger = configure_logging()
 TASKS: list[dict] = []
 NEXT_ID = 1
+TASKS_LOCK = threading.Lock()
 
 
 class TaskHandler(BaseHTTPRequestHandler):
@@ -98,38 +101,48 @@ class TaskHandler(BaseHTTPRequestHandler):
             return self._send_json(200, {"status": "ok"})
 
         if path == "/tasks" and self.command == "GET":
-            return self._send_json(200, {"tasks": TASKS})
+            with TASKS_LOCK:
+                snapshot = [dict(t) for t in TASKS]
+            return self._send_json(200, {"tasks": snapshot})
 
         if path == "/tasks" and self.command == "POST":
             data = self._read_json_body()
             title = str(data.get("title", "")).strip()
             if not title:
                 return self._send_json(400, {"error": "title is required"})
-            task = {"id": NEXT_ID, "title": title, "done": False}
-            NEXT_ID += 1
-            TASKS.append(task)
-            logger.info("Task created", extra={"event": "task_created", "task_id": task["id"]})
-            return self._send_json(201, task)
+            with TASKS_LOCK:
+                task = {"id": NEXT_ID, "title": title, "done": False}
+                NEXT_ID += 1
+                TASKS.append(task)
+                task_copy = dict(task)
+            logger.info("Task created", extra={"event": "task_created", "task_id": task_copy["id"]})
+            return self._send_json(201, task_copy)
 
         if path.startswith("/tasks/") and self.command in {"PATCH", "DELETE"}:
             parts = path.strip("/").split("/")
             if len(parts) != 2 or not parts[1].isdigit():
                 return self._send_json(400, {"error": "invalid task id"})
             task_id = int(parts[1])
-            task = next((t for t in TASKS if t["id"] == task_id), None)
-            if not task:
-                return self._send_json(404, {"error": "task not found"})
 
             if self.command == "PATCH":
                 data = self._read_json_body()
-                if "done" in data:
-                    task["done"] = bool(data["done"])
-                if "title" in data and str(data["title"]).strip():
-                    task["title"] = str(data["title"]).strip()
-                return self._send_json(200, task)
+                with TASKS_LOCK:
+                    task = next((t for t in TASKS if t["id"] == task_id), None)
+                    if not task:
+                        return self._send_json(404, {"error": "task not found"})
+                    if "done" in data:
+                        task["done"] = bool(data["done"])
+                    if "title" in data and str(data["title"]).strip():
+                        task["title"] = str(data["title"]).strip()
+                    task_copy = dict(task)
+                return self._send_json(200, task_copy)
 
             if self.command == "DELETE":
-                TASKS.remove(task)
+                with TASKS_LOCK:
+                    task = next((t for t in TASKS if t["id"] == task_id), None)
+                    if not task:
+                        return self._send_json(404, {"error": "task not found"})
+                    TASKS.remove(task)
                 return self._send_json(200, {"deleted_id": task_id})
 
         if path == "/boom" and self.command == "GET":
@@ -185,11 +198,13 @@ class TaskHandler(BaseHTTPRequestHandler):
             )
 
 
-def run_server(host: str = "127.0.0.1", port: int = 8000) -> None:
-    server = ThreadingHTTPServer((host, port), TaskHandler)
+def run_server(host: str | None = None, port: int | None = None) -> None:
+    bind_host = host or os.getenv("HOST", "0.0.0.0")
+    bind_port = port or int(os.getenv("PORT", "8000"))
+    server = ThreadingHTTPServer((bind_host, bind_port), TaskHandler)
     logger.info(
         "Task tracker service starting",
-        extra={"event": "app_startup", "host": host, "port": port},
+        extra={"event": "app_startup", "host": bind_host, "port": bind_port},
     )
     try:
         server.serve_forever()
