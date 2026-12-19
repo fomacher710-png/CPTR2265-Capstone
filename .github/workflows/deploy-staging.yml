@@ -1,0 +1,106 @@
+name: Deploy Task Tracker (Staging)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Syntax & compile check
+        run: python -m py_compile app.py
+
+      - name: Run tests (if present)
+        run: |
+          if [ -f test_app.py ] || compgen -G "test_*.py" > /dev/null; then
+            python -m unittest discover -v
+          else
+            echo "No unit tests found; skipping."
+          fi
+
+      - name: Smoke test HTTP endpoints
+        run: |
+          python app.py &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8000/health > /dev/null; then
+              break
+            fi
+            sleep 0.2
+          done
+
+          curl -sf http://127.0.0.1:8000/health | grep -q '"status": "ok"'
+          CREATED_ID=$(curl -sf -X POST -H "Content-Type: application/json" \
+            -d '{"title":"ci-smoke"}' http://127.0.0.1:8000/tasks | python -c "import sys,json; print(json.load(sys.stdin)['id'])")
+          curl -sf http://127.0.0.1:8000/tasks | grep -q "ci-smoke"
+          curl -sf -X PATCH -H "Content-Type: application/json" \
+            -d '{"done":true}' "http://127.0.0.1:8000/tasks/${CREATED_ID}" | grep -q '"done": true'
+          curl -sf -X DELETE "http://127.0.0.1:8000/tasks/${CREATED_ID}" | grep -q '"deleted_id"'
+
+  deploy-staging:
+    needs: test
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+      url: ${{ vars.STAGING_URL }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install SSH key
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.STAGING_SSH_KEY }}
+
+      - name: Add staging host to known_hosts
+        run: |
+          mkdir -p ~/.ssh
+          ssh-keyscan -H "${{ secrets.STAGING_HOST }}" >> ~/.ssh/known_hosts
+
+      - name: Sync application to staging
+        run: |
+          rsync -az --delete \
+            --exclude='.git/' \
+            --exclude='.github/' \
+            --exclude='__pycache__/' \
+            ./ "${{ secrets.STAGING_USER }}@${{ secrets.STAGING_HOST }}:/opt/task-tracker/"
+
+      - name: Restart service & verify staging health
+        run: |
+          ssh "${{ secrets.STAGING_USER }}@${{ secrets.STAGING_HOST }}" << 'EOF'
+            set -euo pipefail
+            sudo systemctl restart task-tracker.service
+            sudo systemctl is-active --quiet task-tracker.service
+
+            for i in $(seq 1 30); do
+              if curl -sf http://127.0.0.1:8000/health > /dev/null; then
+                echo "Staging health check passed."
+                exit 0
+              fi
+              sleep 0.5
+            done
+
+            echo "Staging health check failed."
+            sudo journalctl -u task-tracker.service -n 50 --no-pager
+            exit 1
+          EOF
