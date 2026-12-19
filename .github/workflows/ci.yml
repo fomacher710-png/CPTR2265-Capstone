@@ -12,6 +12,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Check repo layout
+        run: ls -la && find . -maxdepth 3 -name "task_tracker.py"
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
